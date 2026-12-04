@@ -7,6 +7,11 @@
 //   invite_client  — create (or re-send) a portal login for someone at that client and email them a set-password link
 //   client_access  — turn a portal login off or on
 // A portal login is never a staff login: the database keeps it out of everything except the portal.
+//
+// Outside testers (2026-11fh, admins only):
+//   invite_tester  — create (or re-send) a tester login: which projects they test, and who their reports go to
+//   tester_update  — change their projects / who reports go to, or turn their access off or on
+// A tester sees only the reports they sent (upgrade-2026-11fh.sql).
 import { createClient } from "npm:@supabase/supabase-js@2";
 
 const cors = {
@@ -119,6 +124,74 @@ Deno.serve(async (req) => {
 
     // everything below: admins only
     if (!me.is_admin) return json({ error: "Only admins can manage users." }, 403);
+
+    // ---------- outside testers (2026-11fh) ----------
+    // the projects must exist; the person reports go to must be an active team member
+    const testerSettings = async (): Promise<{ projects: string[]; tester_for: string } | { error: string }> => {
+      const projects = [...new Set((Array.isArray(body.projects) ? body.projects : []).map((x: unknown) => String(x)))].slice(0, 50);
+      if (!projects.length) return { error: "Pick at least one project for them to test." };
+      const { data: found } = await admin.from("projects").select("id").in("id", projects);
+      if ((found ?? []).length !== projects.length) return { error: "One of those projects wasn’t found." };
+      const tester_for = String(body.tester_for ?? who.user.id);
+      const { data: lead } = await admin.from("profiles").select("id,is_active,client_id,tester_for").eq("id", tester_for).maybeSingle();
+      if (!lead || !lead.is_active || lead.client_id || lead.tester_for) return { error: "Reports must go to an active team member." };
+      return { projects, tester_for };
+    };
+    if (action === "invite_tester") {
+      const email = String(body.email ?? "").trim().toLowerCase();
+      const full_name = String(body.full_name ?? "").trim().slice(0, 120);
+      const phone = String(body.phone ?? "").trim().slice(0, 40);
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return json({ error: "Enter a valid email address." }, 400);
+      if (!full_name) return json({ error: "Enter the person’s name." }, 400);
+      const set = await testerSettings();
+      if ("error" in set) return json({ error: set.error }, 400);
+
+      const { data: existing } = await admin.from("profiles").select("id,client_id,tester_for").ilike("email", email.replace(/[\\%_]/g, (c) => "\\" + c)).limit(1).maybeSingle();
+      let id = existing?.id as string | undefined;
+      if (existing && existing.client_id) return json({ error: "This email already has a client portal login." }, 400);
+      if (existing && !existing.tester_for) return json({ error: "This email belongs to a team login, so it can’t be a tester login." }, 400);
+      if (!id) {
+        const { data, error } = await admin.auth.admin.createUser({ email, password: randomPassword(), email_confirm: true, user_metadata: { full_name } });
+        if (error) return json({ error: error.message }, 400);
+        id = data.user!.id;
+      }
+      // the database turns this into a tester-only login (never active as staff)
+      const { error: pErr } = await admin.from("profiles").update({ full_name, ...(phone ? { phone } : {}), tester_for: set.tester_for, tester_projects: set.projects, tester_active: true, email_notifications: "all" }).eq("id", id);
+      if (pErr) return json({ error: "The login was created, but couldn’t be set up as a tester: " + pErr.message }, 400);
+      await admin.auth.admin.updateUserById(id, { ban_duration: "none" });
+
+      const { data: link, error: lErr } = await admin.auth.admin.generateLink({ type: "recovery", email, options: { redirectTo: APP_URL } });
+      if (lErr) return json({ error: "The login is ready, but the invite link couldn’t be made: " + lErr.message }, 400);
+      const url = link.properties?.action_link ?? "";
+      const { data: pj } = await admin.from("projects").select("name").in("id", set.projects);
+      await admin.from("notifications").insert({ user_id: id,
+        title: "You’re invited to test with Tcipher",
+        body: (me.full_name || "The Tcipher team") + " invited you to report bugs on " + (pj ?? []).map((p: { name: string }) => p.name).join(", ") + ". You’ll see the reports you send and where each one stands.\n\n" +
+          "1. Set your password with this link (it works once, for a limited time): " + url + "\n" +
+          "2. After that, sign in any time at " + APP_URL + " with " + email + ".\n\nIf the link has expired, ask " + (me.full_name || "your contact at Tcipher") + " to send a new invite." });
+      return json({ ok: true, id, link: url, resent: !!existing });
+    }
+    if (action === "tester_update") {
+      const id = String(body.id ?? "");
+      const { data: p } = await admin.from("profiles").select("id,tester_for").eq("id", id).maybeSingle();
+      if (!p || !p.tester_for) return json({ error: "That isn’t a tester login." }, 400);
+      const patch: Record<string, unknown> = {};
+      if (body.projects !== undefined || body.tester_for !== undefined) {
+        const set = await testerSettings();
+        if ("error" in set) return json({ error: set.error }, 400);
+        patch.tester_projects = set.projects; patch.tester_for = set.tester_for;
+      }
+      if (typeof body.on === "boolean") {
+        const { error } = await admin.auth.admin.updateUserById(id, { ban_duration: body.on ? "none" : "876000h" });
+        if (error) return json({ error: error.message }, 400);
+        patch.tester_active = body.on;
+      }
+      if (Object.keys(patch).length) {
+        const { error } = await admin.from("profiles").update(patch).eq("id", id);
+        if (error) return json({ error: error.message }, 400);
+      }
+      return json({ ok: true });
+    }
 
     if (action === "create") {
       const email = String(body.email ?? "").trim().toLowerCase();

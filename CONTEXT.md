@@ -1,7 +1,7 @@
 # Tcipher Workspace — working context
 
 What this project is, how it's built and released, the rules we work by, and where things stand.
-Last updated: 18 November 2026 (live version **2026-11fa**, service-worker cache **tc-shell-v117**).
+Last updated: 4 December 2026 (code version **2026-11fh**, service-worker cache **tc-shell-v124**; 11fh not pushed yet).
 
 > This repository is public and served by GitHub Pages, so this file is readable on the web.
 > It deliberately contains **no secret values** (keys, tokens, passwords) and no personal email addresses.
@@ -109,6 +109,7 @@ Edge Functions in the repo: `push-function.ts`, `google-sync-function.ts`, `file
 
 | Version | What changed |
 |---|---|
+| 2026-11fh | **Outside testers** (not live yet): an admin invites someone from outside (Admin › Users › Outside testers), picks the projects they test and who their reports go to. They sign in to a tester portal, report bugs, suggestions and questions, and see only the reports they sent (status, and replies sent with "Reply to tester"). Reports are Support tickets (Reported via: Outside tester, no client) assigned to the chosen person. Needs `upgrade-2026-11fh.sql`, and `admin-users` + `google-sync` redeployed. |
 | 2026-11fa | Picture viewer works on laptops (zoom bar, Cmd/Ctrl + scroll and pinch, Fit width, drag; tall screenshots open at full width; file pictures use it too). Report a problem in the laptop sidebar. |
 | 2026-11ez | Install popup at the first reload on a new device (then every 5th open); "Turn on notifications" guide in the popup and on the installed app's first open. |
 | 2026-11ey | Installed desktop app icon drawn to Apple's macOS template (no grey frame on macOS 26). |
@@ -133,6 +134,9 @@ Android app: **1.8** (startup screen matches the web welcome screen, real versio
   the "Tcipher Technologies" business-portfolio invite fails with "The user cannot be added to the business".
   Open question: should Instagram ad leads go to the Instagram pipeline (currently General)? Plan and owner handoff
   are in Claude Docs ("WhatsApp and Meta Lead Ads integration: technical plan").
+- **Outside testers (2026-11fh)** — committed, not pushed. Before inviting anyone: run `upgrade-2026-11fh.sql`, redeploy
+  `admin-users` (invite) and `google-sync` (emails to testers). Known: the portal's "last seen" ping is refused for clients
+  and testers (presence needs an active staff account), so they get emails even while the portal is open.
 - **Notifications** — web push (computers, iPhone Home Screen app), Firebase (Android app) and Apple (iPhone app) all
   verified on 18 Nov 2026. On Macs, Chrome must be allowed in System Settings › Notifications and Chrome kept running.
 - **Install guide** — `Tcipher-App-Install-Guide.pdf` (6 pages, kept outside the repo) for the team.

@@ -3502,7 +3502,7 @@ function upsertCache(t, row){
 }
 
 async function notify(userIds, title, body, tbl, entityId){
-  const ids = [...new Set((userIds || []).filter(id => id && id !== S.me.id && !(person(id) || {}).client_id))];
+  const ids = [...new Set((userIds || []).filter(id => id && id !== S.me.id && !(person(id) || {}).client_id && !(person(id) || {}).tester_for))];
   if (!ids.length) return;
   try { await sb.from("notifications").insert(ids.map(user_id => ({ user_id, title, body: body || "", tbl: tbl || "", entity_id: entityId || null }))); }
   catch (e) { console.warn("notify", e); }
@@ -4225,15 +4225,15 @@ const MOD = {
       { k: "project_id", l: "Project", t: "ref", ref: "projects" },
       { k: "priority", l: "Priority", t: "select", o: PRIORITY, req: true, def: "Medium", filter: true },
       { k: "status", l: "Status", t: "select", o: ["Open","In progress","Waiting on client","Resolved","Closed"], req: true, def: "Open" },
-      { k: "channel", l: "Reported via", t: "select", o: ["Email","Phone","WhatsApp","Portal","Meeting"], req: true, def: "Email", filter: true },
-      { k: "client_visible", l: "Client portal", t: "bool", cb: "Show in the client’s portal (they see the title, details, status and replies sent to them)", def: true, show: r => ticketsHavePortal() && !!r.client_id },
+      { k: "channel", l: "Reported via", t: "select", o: ["Email","Phone","WhatsApp","Portal","Meeting",["Tester","Outside tester"]], req: true, def: "Email", filter: true },
+      { k: "client_visible", l: "Portal", t: "bool", cb: "Show in their portal: the client, or the outside tester who reported it, sees the title, details, status and replies sent to them", def: true, show: r => ticketsHavePortal() && (!!r.client_id || r.channel === "Tester") },
       { k: "assignee_id", l: "Assigned to", t: "user", filter: true },
       { k: "due_date", l: "Respond by", t: "date" }
     ],
     cols: ["title","client_id","priority","status","assignee_id",
       { k: "due_date", l: "Respond by", render: (v, r) => dueTag(v, ["Resolved","Closed"].includes(r.status)) || h("span", { class: "muted" }, "–") },
       { k: "created_at", l: "Opened", get: r => fmtAgo(r.created_at) }],
-    board: { field: "status", card: genericCard("title", r => [pill(r.priority), r.client_id ? refLabel("clients", r.client_id) : null, dueTag(r.due_date, ["Resolved","Closed"].includes(r.status))], "assignee_id") },
+    board: { field: "status", card: genericCard("title", r => [pill(r.priority), r.client_id ? refLabel("clients", r.client_id) : r.channel === "Tester" ? "Outside tester" + (pname(r.created_by) ? ": " + pname(r.created_by) : "") : null, dueTag(r.due_date, ["Resolved","Closed"].includes(r.status))], "assignee_id") },
     defaultView: "board",
     sort: sortByPrioDue,
     summary: rs => [
@@ -5355,9 +5355,12 @@ function commentsSection(tbl, id){
   });
   const withKinds = ["leads","deals"].includes(tbl);
   const tk = tbl === "tickets" ? byId("tickets", id) : null;
-  const toClient = !!(tk && tk.client_id && tk.client_visible !== false && ticketsHavePortal());
+  // (2026-11fh) an outside tester's report: replies can go to the tester the same way
+  const toTester = !!(tk && !tk.client_id && tk.channel === "Tester" && tk.client_visible !== false && tk.created_by);
+  const toClient = !!(tk && (tk.client_id || toTester) && tk.client_visible !== false && ticketsHavePortal());
+  const who = toTester ? "tester" : "client";
   let audience = "internal";
-  const audSeg = toClient ? segmented([["internal", "Internal note"], ["client", "Reply to client"]], audience, v => { audience = v; ta.placeholder = v === "client" ? "Reply to the client: they’ll see this in their portal and get an email" : "Internal note: only the team sees this"; post.textContent = v === "client" ? "Send to client" : "Post comment"; }) : null;
+  const audSeg = toClient ? segmented([["internal", "Internal note"], ["client", "Reply to " + who]], audience, v => { audience = v; ta.placeholder = v === "client" ? "Reply to the " + who + ": they’ll see this in their portal and get an email" : "Internal note: only the team sees this"; post.textContent = v === "client" ? "Send to " + who : "Post comment"; }) : null;
   let kind = "Info";
   const kindSeg = withKinds ? segmented([["Info","Info"], ["Action","Action needed"], ["Escalation","Escalation"]], kind, v => { kind = v; }) : null;
   if (toClient) ta.placeholder = "Internal note: only the team sees this";
@@ -5370,7 +5373,8 @@ function commentsSection(tbl, id){
       for (const c of cs) list.append(h("div", { class: "cmt" }, avatar(c.author_id, "sm"),
         h("div", { class: "bd" }, h("div", { class: "hd" }, h("b", {}, pname(c.author_id) || "Someone"), c.kind && c.kind !== "Info" ? h("span", { class: "pill " + (c.kind === "Escalation" ? "bad" : "ok"), style: "font-size:11px" }, c.kind === "Action" ? "Action needed" : c.kind) : null, fmtAgo(c.created_at),
           c.via_email ? h("span", { class: "viaemail", title: "Posted by replying to an email" }, " · via email") : null,
-          (person(c.author_id) || {}).client_id ? h("span", { class: "pill info", style: "font-size:11px;margin-left:6px" }, "Client") : c.client_visible ? h("span", { class: "pill ok", style: "font-size:11px;margin-left:6px", title: "The client sees this in their portal" }, "Sent to client") : null,
+          (person(c.author_id) || {}).client_id ? h("span", { class: "pill info", style: "font-size:11px;margin-left:6px" }, "Client") : (person(c.author_id) || {}).tester_for ? h("span", { class: "pill info", style: "font-size:11px;margin-left:6px" }, "Outside tester")
+            : c.client_visible ? h("span", { class: "pill ok", style: "font-size:11px;margin-left:6px", title: "The " + who + " sees this in their portal" }, "Sent to " + who) : null,
           c.edited_at ? h("span", { class: "muted cmt-ed", title: "Edited " + new Date(c.edited_at).toLocaleString("en-IN") }, " · edited") : null,
           // (2026-11dx) the person who wrote a comment can change its text
           c.author_id === S.me.id && "edited_at" in c ? h("button", { type: "button", class: "del cmt-edit", onclick: e => editComment(c, e.currentTarget.closest(".cmt")) }, " · Edit") : null,
@@ -13199,7 +13203,7 @@ window.__statusTest = { paint: () => paintStatus(), tick: () => activityTick(), 
    Problem reporting: automatic error capture, a "Report a problem" button,
    and Admin panel › Problems (with "Copy for Claude")
    --------------------------------------------------------------------- */
-const APP_VERSION = "2026-11fg";
+const APP_VERSION = "2026-11fh";
 const CRUMBS = [];                                   // the last things this person did, sent with a report
 function crumb(t){ CRUMBS.push({ t: new Date().toISOString(), s: String(t).slice(0, 120) }); if (CRUMBS.length > 25) CRUMBS.shift(); }
 window.addEventListener("hashchange", () => crumb("opened " + (location.hash.slice(1) || "dashboard")));
@@ -15374,7 +15378,7 @@ function renderAdminUsers(el){
   function draw(){
     body.replaceChildren();
     const s = u.q.toLowerCase();
-    const list = rows("profiles").filter(p => !p.client_id && (u.show === "all" || (u.show === "active" ? p.is_active : !p.is_active)) && (!s || (p.full_name + p.email + p.title).toLowerCase().includes(s)));
+    const list = rows("profiles").filter(p => !p.client_id && !p.tester_for && (u.show === "all" || (u.show === "active" ? p.is_active : !p.is_active)) && (!s || (p.full_name + p.email + p.title).toLowerCase().includes(s)));
     const tb = h("tbody");
     for (const p of list) tb.append(h("tr", { class: "click", tabindex: "0", onclick: () => openUserEditor(p.id), onkeydown: e => { if (e.key === "Enter") openUserEditor(p.id); } },
       h("td", {}, personChip(p.id)), h("td", {}, p.email), h("td", {}, p.is_admin ? h("span", { class: "pill" }, "Admin") : (refLabel("roles", p.role_id) || h("span", { class: "muted" }, "No role"))),
@@ -15385,6 +15389,84 @@ function renderAdminUsers(el){
   q.addEventListener("input", () => { u.q = q.value; draw(); });
   el.append(h("div", { class: "tb" }, q, segmented([["active","Active"], ["inactive","Turned off"], ["all","All"]], u.show, v => { u.show = v; draw(); })), body);
   draw();
+  if (rows("profiles").length && rows("profiles")[0] && "tester_for" in rows("profiles")[0]) el.append(outsideTestersPanel());
+}
+
+/* (2026-11fh) Outside testers: people from outside the company who test a project. They sign in to the tester portal,
+   report bugs, suggestions and questions on the projects they're given, and see only the reports they sent. Each report
+   is a ticket (Reported via: Outside tester) assigned to the person below, who hands it on to the team. */
+function outsideTestersPanel(){
+  const sec = h("div", { class: "panel", style: "margin-top:var(--s5)" });
+  const projName = id => refLabel("projects", id) || "a project";
+  function draw(){
+    const testers = rows("profiles").filter(p => p.tester_for).sort((a, b) => String(a.full_name).localeCompare(String(b.full_name)));
+    sec.replaceChildren(
+      h("div", { style: "display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap" },
+        h("div", {}, h("h3", { style: "margin:0" }, "Outside testers"),
+          h("p", { class: "muted", style: "margin:4px 0 0;font-size:13px;max-width:640px" }, "People from outside the company who test a project. They report bugs on the projects you pick and see only the reports they sent (status, and the replies you send them). Their reports appear in Support tickets, assigned to the person you choose, who hands them on to the team.")),
+        h("button", { type: "button", class: "btn soft sm", onclick: () => editor(null) }, ic("userPlus", 15), "Invite a tester")),
+      testers.length ? h("div", { class: "tablewrap", style: "margin-top:12px" }, h("table", {},
+        h("thead", {}, h("tr", {}, ["Name", "Email", "Projects", "Reports go to", "Access", ""].map(x => h("th", {}, x)))),
+        h("tbody", {}, testers.map(p => h("tr", {},
+          h("td", {}, h("b", {}, p.full_name)), h("td", {}, p.email),
+          h("td", {}, (p.tester_projects || []).map(projName).join(", ") || h("span", { class: "muted" }, "None")),
+          h("td", {}, pname(p.tester_for) || h("span", { class: "muted" }, "–")),
+          h("td", {}, p.tester_active ? pill("Active", "ok") : pill("Turned off", "bad")),
+          h("td", { style: "white-space:nowrap" },
+            h("button", { type: "button", class: "btn sm ghost", onclick: () => editor(p) }, "Edit"),
+            h("button", { type: "button", class: "btn sm ghost", onclick: async () => {
+              if (p.tester_active && !confirm("Turn off " + p.full_name + "’s access? They won’t be able to sign in. Their reports stay.")) return;
+              try { await callAdmin({ action: "tester_update", id: p.id, on: !p.tester_active }); upsertCache("profiles", Object.assign({}, p, { tester_active: !p.tester_active })); toast(p.tester_active ? "Access turned off." : "Access turned on."); draw(); } catch (e) { fail(e); }
+            } }, p.tester_active ? "Turn off" : "Turn on"))))))) : h("p", { class: "nothing", style: "margin-top:12px" }, "No outside testers yet."));
+  }
+  function editor(p){
+    const nm = h("input", { class: "in", value: p ? p.full_name : "", maxlength: "120", disabled: !!p });
+    const em = h("input", { class: "in", type: "email", value: p ? p.email : "", maxlength: "200", disabled: !!p });
+    const ph = h("input", { class: "in", type: "tel", value: p ? p.phone || "" : "", maxlength: "40", disabled: !!p });
+    const chosen = new Set(p ? p.tester_projects || [] : []);
+    const projects = rows("projects").slice().sort((a, b) => (["Completed", "Cancelled"].includes(a.status) - ["Completed", "Cancelled"].includes(b.status)) || String(a.name).localeCompare(String(b.name)));
+    const boxes = h("div", { style: "display:flex;flex-direction:column;gap:6px;max-height:220px;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:8px 10px" },
+      projects.length ? projects.map(pr => h("label", { style: "display:flex;gap:8px;align-items:center" }, h("input", { type: "checkbox", value: pr.id, checked: chosen.has(pr.id), onchange: e => { if (e.target.checked) chosen.add(pr.id); else chosen.delete(pr.id); } }),
+        pr.name, pr.status && pr.status !== "Active" ? h("span", { class: "muted" }, " · " + pr.status) : null)) : h("p", { class: "nothing" }, "No projects yet."));
+    const staff = activePeople().filter(x => !x.client_id && !x.tester_for).sort((a, b) => String(a.full_name).localeCompare(String(b.full_name)));
+    const lead = h("select", { class: "in" }, staff.map(x => h("option", { value: x.id, selected: x.id === (p ? p.tester_for : S.me.id) }, x.full_name + (x.id === S.me.id ? " (you)" : ""))));
+    const err = h("p", { class: "err", hidden: true });
+    const save = h("button", { type: "button", class: "btn pri", onclick: async () => {
+      err.hidden = true;
+      if (!p && (!nm.value.trim() || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(em.value.trim()))) { err.textContent = "Enter their name and a valid email."; err.hidden = false; return; }
+      if (!chosen.size) { err.textContent = "Pick at least one project for them to test."; err.hidden = false; return; }
+      save.disabled = true;
+      try {
+        if (p) {
+          await callAdmin({ action: "tester_update", id: p.id, projects: [...chosen], tester_for: lead.value });
+          upsertCache("profiles", Object.assign({}, p, { tester_projects: [...chosen], tester_for: lead.value }));
+          closeDlg(); toast("Saved."); draw();
+        } else {
+          const r = await callAdmin({ action: "invite_tester", full_name: nm.value.trim(), email: em.value.trim(), phone: ph.value.trim(), projects: [...chosen], tester_for: lead.value });
+          sb.from("profiles").select("*").eq("id", r.id).maybeSingle().then(x => { if (x.data) { upsertCache("profiles", x.data); draw(); } }, () => {});
+          sent(em.value.trim(), r);
+        }
+      } catch (e) { err.textContent = friendly(e); err.hidden = false; save.disabled = false; }
+    } }, p ? "Save" : "Send invite");
+    const resend = p ? h("button", { type: "button", class: "btn ghost", title: "Email a new set-password link", onclick: async () => {
+      try { const r = await callAdmin({ action: "invite_tester", full_name: p.full_name, email: p.email, phone: p.phone || "", projects: [...chosen].length ? [...chosen] : p.tester_projects, tester_for: lead.value }); sent(p.email, r); } catch (e) { fail(e, "Couldn’t send the invite"); }
+    } }, "Resend invite") : null;
+    openDialog(p ? p.full_name : "Invite an outside tester", [
+      p ? h("p", { class: "muted", style: "margin-top:0" }, p.email) : h("p", { class: "muted", style: "margin-top:0" }, "They get an email to set a password. After signing in they see only the tester portal: a form to report bugs on the projects below, and their own reports."),
+      p ? null : h("div", { class: "form" }, h("label", { class: "fl" }, "Name", nm), h("label", { class: "fl" }, "Email", em), h("label", { class: "fl" }, "Phone (optional)", ph)),
+      h("div", { class: "fl" }, "Projects they test", boxes),
+      h("label", { class: "fl" }, "Their reports go to", lead, h("small", { class: "muted" }, "Each report is assigned to this person, who can hand it on to anyone in the team. The tester isn’t told who.")),
+      err].filter(Boolean), [resend, h("button", { type: "button", class: "btn ghost", onclick: () => closeDlg() }, "Cancel"), save].filter(Boolean), true);
+  }
+  function sent(email, r){
+    openDialog("Invite sent", [h("p", {}, (r.resent ? "A new invite is on its way to " : "An invite is on its way to ") + email + ". It arrives from the notifications mailbox within a few minutes."),
+      h("p", { class: "muted" }, "If it doesn’t arrive, you can send them this one-time link yourself (WhatsApp, email). It lets them set their password, and expires after a while:"),
+      h("div", { style: "display:flex;gap:8px" }, h("input", { class: "in", readonly: true, value: r.link || "" }), h("button", { type: "button", class: "btn", onclick: () => { navigator.clipboard.writeText(r.link || "").then(() => toast("Link copied."), () => toast("Couldn’t copy.")); } }, ic("copy", 15), "Copy"))],
+      [h("button", { type: "button", class: "btn pri", onclick: () => { closeDlg(); draw(); } }, "Done")], true);
+  }
+  if (!S.loaded.has("projects")) load("projects").then(() => draw(), () => {});
+  draw();
+  return sec;
 }
 
 function openUserEditor(id){
@@ -17062,13 +17144,20 @@ async function loadSettings(){ try { const r = ok(await sb.from("settings").sele
    meetings, project progress, releases, files and proposals. Everything comes from the portal_* database
    functions, which check the company on every call; the staff workspace never starts for them.
    --------------------------------------------------------------------- */
-const P = { data: null, at: 0, seq: 0, notes: [], timer: null, links: new Map(), hooked: false, lastRoute: "" };
+const P = { data: null, at: 0, seq: 0, notes: [], timer: null, links: new Map(), hooked: false, lastRoute: "", tester: false };
 const P_STATUS = { "Open": ["Received", "info"], "In progress": ["In progress", "warn"], "Waiting on client": ["Waiting on you", "bad"], "Resolved": ["Resolved", "ok"], "Closed": ["Closed", "grey"] };
 const P_KIND = { Bug: ["Bug", "bug"], Requirement: ["Requirement", "sparkle"], Question: ["Question", "message"] };
 const P_PRIORITY = [["Low", "Low"], ["Medium", "Normal"], ["High", "High"], ["Critical", "Urgent: something is down"]];
 const P_REQ = { Requested: ["Waiting for the team", "info"], Confirmed: ["Confirmed", "ok"], Declined: ["Not possible", "bad"], Cancelled: ["Cancelled", "grey"] };
 const P_TABS = [["home", "Home", "home"], ["requests", "Requests", "bug"], ["meetings", "Meetings", "calendar"], ["projects", "Projects", "briefcase"], ["files", "Files", "paperclip"], ["proposals", "Proposals", "fileText"]];
 const P_MAX_FILE = 25 * 1048576;
+// (2026-11fh) the tester portal: an outside tester sees only the reports they sent, through the tester_* functions
+const P_STATUS_T = { "Open": ["Received", "info"], "In progress": ["Being worked on", "warn"], "Waiting on client": ["Waiting on you", "bad"], "Resolved": ["Fixed: please retest", "ok"], "Closed": ["Closed", "grey"] };
+const P_KIND_T = { Bug: ["Bug", "bug"], Requirement: ["Suggestion", "sparkle"], Question: ["Question", "message"] };
+const P_TABS_T = [["home", "Home", "home"], ["requests", "My reports", "bug"]];
+const pSt = () => P.tester ? P_STATUS_T : P_STATUS;
+const pKinds = () => P.tester ? P_KIND_T : P_KIND;
+const pFn = name => (P.tester ? "tester_" : "portal_") + name;
 // like append, but leaves out empty parts (append would print "null")
 const pAdd = (el, ...kids) => el.append(...kids.flat().filter(x => x != null && x !== false));
 const pPill = (map, s) => { const [l, c] = map[s] || [s, "grey"]; return h("span", { class: "pill " + c }, l); };
@@ -17076,11 +17165,11 @@ const pOpen = t => !["Resolved", "Closed"].includes(t.status);
 const pFirst = n => String(n || "").trim().split(/\s+/)[0] || "there";
 const pWhen = iso => { const d = new Date(iso); return d.toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short" }) + ", " + d.toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" }); };
 const pTz = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "your time zone"; } catch (e) { return "your time zone"; } };
-function pErr(e){ const m = friendly(e); return /client accounts/i.test(m) ? "Your portal access is turned off. Ask your contact at Tcipher." : m; }
+function pErr(e){ const m = friendly(e); return /client accounts|outside testers/i.test(m) ? "Your portal access is turned off. Ask your contact at Tcipher." : m; }
 
 async function pLoad(force){
   if (!force && P.data && Date.now() - P.at < 15000) return P.data;
-  const { data, error } = await sb.rpc("portal_overview");
+  const { data, error } = await sb.rpc(pFn("overview"));
   if (error) throw error;
   P.data = data; P.at = Date.now(); return data;
 }
@@ -17093,9 +17182,9 @@ function pRoute(){
 }
 const pGo = r => { location.hash = "#p/" + r; };
 
-async function startPortal(me){
-  S.portal = true; S.me = me; P.data = null; P.at = 0;
-  document.title = "Client portal – Tcipher";
+async function startPortal(me, tester){
+  S.portal = true; S.me = me; P.data = null; P.at = 0; P.tester = !!tester;
+  document.title = (P.tester ? "Tester portal" : "Client portal") + " – Tcipher";
   const root = $("portal"); root.replaceChildren(); showScreen("portal");
   if (!P.hooked) {
     P.hooked = true;
@@ -17108,7 +17197,7 @@ async function startPortal(me){
   pBell(); pPresence();
   clearInterval(P.timer); P.timer = setInterval(() => { if (!S.portal) return; pBell(); pPresence(); }, 60000);
 }
-function stopPortal(){ S.portal = false; clearInterval(P.timer); P.timer = null; P.data = null; P.links.clear(); const r = $("portal"); if (r) r.replaceChildren(); }
+function stopPortal(){ S.portal = false; P.tester = false; clearInterval(P.timer); P.timer = null; P.data = null; P.links.clear(); const r = $("portal"); if (r) r.replaceChildren(); }
 // while someone is looking at the portal, their updates aren't emailed as well
 function pPresence(){ if (S.me) sb.from("presence").upsert({ user_id: S.me.id, last_seen_at: new Date().toISOString() }, { onConflict: "user_id" }).then(() => {}, () => {}); }
 
@@ -17116,11 +17205,11 @@ function pShell(root){
   const bell = h("button", { type: "button", class: "iconbtn pt-bell", "aria-label": "Updates", onclick: e => { e.stopPropagation(); pBellPanel(); } }, ic("bell", 18), h("span", { class: "dot", hidden: true }));
   root.append(
     h("header", { class: "pt-top" },
-      h("a", { class: "pt-brand", href: "#p/home", "aria-label": "Client portal home" }, h("img", { src: LOGO_DARK, alt: "Tcipher" }), h("span", { class: "pt-for" }, "Client portal")),
+      h("a", { class: "pt-brand", href: "#p/home", "aria-label": (P.tester ? "Tester" : "Client") + " portal home" }, h("img", { src: LOGO_DARK, alt: "Tcipher" }), h("span", { class: "pt-for" }, P.tester ? "Tester portal" : "Client portal")),
       h("span", { class: "grow" }),
       bell,
       h("a", { class: "pt-me", href: "#p/profile", title: "Your profile" }, avatar(S.me.id, "sm"), h("span", { class: "pt-me-name" }, S.me.full_name))),
-    h("nav", { class: "pt-nav", "aria-label": "Portal" }, P_TABS.map(([r, l, i]) => h("a", { href: "#p/" + r, "data-r": r }, ic(i, 16), h("span", {}, l)))),
+    h("nav", { class: "pt-nav", "aria-label": "Portal" }, (P.tester ? P_TABS_T : P_TABS).map(([r, l, i]) => h("a", { href: "#p/" + r, "data-r": r }, ic(i, 16), h("span", {}, l)))),
     h("main", { class: "pt-main", id: "ptMain" }),
     h("div", { class: "pt-npanel", id: "ptNotes", hidden: true }));
 }
@@ -17137,7 +17226,8 @@ async function pRender(){
   if (seq !== P.seq) return;
   const v = h("div", { class: "pt-view" });
   try {
-    if (page === "requests" && arg === "new") pNewTicket(v, d, arg2);
+    if (P.tester && !["requests", "ticket", "profile"].includes(page)) pTesterHome(v, d);
+    else if (page === "requests" && arg === "new") pNewTicket(v, d, arg2);
     else if (page === "requests") pRequests(v, d, arg);
     else if (page === "ticket") await pTicket(v, d, arg);
     else if (page === "meetings" && arg === "new") pNewMeeting(v, d);
@@ -17155,12 +17245,12 @@ async function pRender(){
 const pHead = (title, sub, ...actions) => h("div", { class: "pt-head" }, h("div", {}, h("h1", {}, title), sub ? h("p", { class: "muted" }, sub) : null), actions.length ? h("div", { class: "pt-head-acts" }, actions) : null);
 const pEmpty = (text, action) => h("div", { class: "pt-none" }, h("p", {}, text), action || null);
 function pTicketRow(t){
-  const [kl, ki] = P_KIND[t.kind] || [t.kind, "bug"];
+  const [kl, ki] = pKinds()[t.kind] || [t.kind, "bug"];
   return h("a", { class: "pt-row", href: "#p/ticket/" + t.id },
     h("span", { class: "pt-kind k-" + String(t.kind).toLowerCase(), title: kl }, ic(ki, 16)),
     h("span", { class: "pt-row-main" }, h("b", {}, t.title),
       h("span", { class: "muted" }, [kl, t.project, "updated " + fmtAgo(t.updated_at), t.replies ? t.replies + (t.replies === 1 ? " message" : " messages") : ""].filter(Boolean).join(" · "))),
-    pPill(P_STATUS, t.status));
+    pPill(pSt(), t.status));
 }
 // the next time each of their meetings happens (repeating ones too)
 function pUpcoming(d){
@@ -17210,14 +17300,45 @@ function pHome(v, d){
     side));
 }
 
+// (2026-11fh) the tester portal's home: report something, and the reports they sent
+function pTesterHome(v, d){
+  const open = d.tickets.filter(pOpen), waiting = d.tickets.filter(t => t.status === "Waiting on client"), retest = d.tickets.filter(t => t.status === "Resolved");
+  const stat = (label, value, href, tone) => h("a", { class: "pt-stat" + (tone ? " " + tone : ""), href }, h("span", { class: "muted" }, label), h("b", {}, value));
+  const act = (icon, title, text, href) => h("a", { class: "pt-act", href }, h("span", { class: "pt-act-ic" }, ic(icon, 18)), h("span", {}, h("b", {}, title), h("span", { class: "muted" }, text)));
+  pAdd(v,
+    h("div", { class: "pt-hello" }, h("h1", {}, "Hi " + pFirst(d.me.name)), h("p", { class: "muted" }, (d.projects.length ? "Testing " + d.projects.map(p => p.name).join(", ") + ". " : "") + "Report what you find, and follow each report here.")),
+    waiting.length ? h("div", { class: "pt-banner bad" }, ic("flag", 16), h("span", {}, h("b", {}, waiting.length === 1 ? "1 report is waiting on you. " : waiting.length + " reports are waiting on you. "), "The team needs your answer to continue."),
+      h("a", { class: "btn sm", href: waiting.length === 1 ? "#p/ticket/" + waiting[0].id : "#p/requests/waiting" }, "Open")) : null,
+    h("div", { class: "pt-acts" },
+      act("bug", "Report a bug", "Something isn’t working", "#p/requests/new/Bug"),
+      act("sparkle", "Suggest an improvement", "Something could work better", "#p/requests/new/Requirement"),
+      act("message", "Ask a question", "Anything about what to test", "#p/requests/new/Question")),
+    h("div", { class: "pt-stats" },
+      stat("Open reports", String(open.length), "#p/requests"),
+      stat("Ready to retest", String(retest.length), "#p/requests/open", retest.length ? "ok" : ""),
+      stat("Waiting on you", String(waiting.length), "#p/requests/waiting", waiting.length ? "bad" : ""),
+      stat("All reports", String(d.tickets.length), "#p/requests/all")));
+  const side = h("div", { class: "pt-side" });
+  if (d.owner) side.append(h("div", { class: "panel pt-card" }, h("h3", {}, "Your contact"),
+    h("p", { class: "pt-owner" }, h("b", {}, d.owner.name), d.owner.title ? h("span", { class: "muted" }, d.owner.title) : null),
+    d.owner.email ? h("a", { class: "pt-contact", href: "mailto:" + d.owner.email }, ic("mail", 15), d.owner.email) : null,
+    d.owner.phone ? h("a", { class: "pt-contact", href: telHref(d.owner.phone) }, ic("phone", 15), d.owner.phone) : null));
+  const recent = d.tickets.slice(0, 8);
+  pAdd(v, h("div", { class: "pt-grid" },
+    h("section", { class: "panel" }, h("div", { class: "pt-sec-h" }, h("h2", {}, "Your recent reports"), h("a", { class: "btn sm", href: "#p/requests/new" }, ic("plus", 15), "New")),
+      recent.length ? h("div", { class: "pt-list" }, recent.map(pTicketRow)) : pEmpty("Nothing yet. Report a bug, suggest an improvement or ask a question, and follow it here.")),
+    side));
+}
+
 function pRequests(v, d, filter){
   let f = ["open", "waiting", "done", "all"].includes(filter) ? filter : "open";
   const list = h("div", { class: "pt-list" });
   const draw = () => {
     const rows = d.tickets.filter(t => f === "all" || (f === "open" ? pOpen(t) : f === "waiting" ? t.status === "Waiting on client" : !pOpen(t)));
-    list.replaceChildren(...(rows.length ? rows.map(pTicketRow) : [pEmpty(f === "waiting" ? "Nothing is waiting on you." : f === "done" ? "Nothing finished yet." : "No open requests.")]));
+    list.replaceChildren(...(rows.length ? rows.map(pTicketRow) : [pEmpty(f === "waiting" ? "Nothing is waiting on you." : f === "done" ? "Nothing finished yet." : P.tester ? "No open reports." : "No open requests.")]));
   };
-  pAdd(v, pHead("Requests", "Bugs, feature requests and questions you’ve sent us, and where each one stands.", h("a", { class: "btn pri", href: "#p/requests/new" }, ic("plus", 16), "New request")),
+  pAdd(v, P.tester ? pHead("My reports", "The bugs, suggestions and questions you’ve sent, and where each one stands. You see only your own reports.", h("a", { class: "btn pri", href: "#p/requests/new" }, ic("plus", 16), "New report"))
+      : pHead("Requests", "Bugs, feature requests and questions you’ve sent us, and where each one stands.", h("a", { class: "btn pri", href: "#p/requests/new" }, ic("plus", 16), "New request")),
     h("div", { class: "pt-filter" }, segmented([["open", "Open"], ["waiting", "Waiting on you"], ["done", "Done"], ["all", "All"]], f, x => { f = x; history.replaceState(null, "", "#p/requests/" + x); draw(); })),
     h("section", { class: "panel" }, list));
   draw();
@@ -17242,10 +17363,10 @@ function pFilePicker(note){
 }
 async function pUpload(file, ticketId){
   const cid = P.data.client.id, safe = file.name.replace(/[^\w.\-]+/g, "_").slice(-80) || "file";
-  const path = "portal/" + cid + "/" + (ticketId ? "t/" + ticketId : "c") + "/" + Date.now() + "-" + uid() + "-" + safe;
+  const path = (P.tester ? "tester/" + S.me.id : "portal/" + cid) + "/" + (ticketId ? "t/" + ticketId : "c") + "/" + Date.now() + "-" + uid() + "-" + safe;
   const up = await sb.storage.from(FILE_BUCKET).upload(path, file, { contentType: file.type || "application/octet-stream", upsert: false });
   if (up.error) throw up.error;
-  const { error } = await sb.rpc("portal_attach", { p_ticket: ticketId || null, p_path: path, p_name: file.name, p_size: file.size, p_mime: file.type || "" });
+  const { error } = await sb.rpc(pFn("attach"), { p_ticket: ticketId || null, p_path: path, p_name: file.name, p_size: file.size, p_mime: file.type || "" });
   if (error) throw error;
 }
 async function pUploadAll(files, ticketId, status){
@@ -17258,14 +17379,15 @@ async function pUploadAll(files, ticketId, status){
 }
 
 function pNewTicket(v, d, kind0){
-  let kind = P_KIND[kind0] ? kind0 : "Bug";
+  const KINDS = pKinds();
+  let kind = KINDS[kind0] ? kind0 : "Bug";
   const HINT = {
     Bug: "What happened, and what did you expect?\n\nSteps to see it:\n1. \n2. \n\nWhere: (page, phone or computer, browser)",
     Requirement: "What should it do, and why does it matter?\n\nWho will use it:\nWhen do you need it:",
     Question: "Ask anything about your project." };
   const title = h("input", { class: "in", maxlength: "200", placeholder: "A short title, e.g. “Login button does nothing on Android”" });
   const details = h("textarea", { class: "in", rows: 9, maxlength: "8000", placeholder: HINT[kind] });
-  const project = d.projects.length ? h("select", { class: "in" }, h("option", { value: "" }, d.projects.length === 1 ? d.projects[0].name : "Not sure / general"), d.projects.length > 1 ? d.projects.map(p => h("option", { value: p.id }, p.name)) : null) : null;
+  const project = d.projects.length ? h("select", { class: "in" }, h("option", { value: "" }, d.projects.length === 1 ? d.projects[0].name : P.tester ? "Pick the project…" : "Not sure / general"), d.projects.length > 1 ? d.projects.map(p => h("option", { value: p.id }, p.name)) : null) : null;
   if (project && d.projects.length === 1) project.firstChild.value = d.projects[0].id;
   const prio = h("select", { class: "in" }, P_PRIORITY.map(([vv, l]) => h("option", { value: vv, selected: vv === "Medium" }, l)));
   const fp = pFilePicker("Add screenshots or files");
@@ -17275,22 +17397,23 @@ function pNewTicket(v, d, kind0){
   const form = h("form", { class: "panel pt-form", onsubmit: async e => {
     e.preventDefault(); err.hidden = true;
     if (title.value.trim().length < 3) { err.textContent = "Give it a short title."; err.hidden = false; title.focus(); return; }
+    if (P.tester && project && d.projects.length > 1 && !project.value) { err.textContent = "Pick the project."; err.hidden = false; project.focus(); return; }
     send.disabled = true; status.textContent = "Sending…";
     try {
-      const { data: id, error } = await sb.rpc("portal_new_ticket", { p_kind: kind, p_title: title.value.trim(), p_details: details.value.trim(), p_priority: prio.value, p_project: project && project.value ? project.value : null });
+      const { data: id, error } = await sb.rpc(pFn("new_ticket"), { p_kind: kind, p_title: title.value.trim(), p_details: details.value.trim(), p_priority: prio.value, p_project: project && project.value ? project.value : null });
       if (error) throw error;
       if (fp.files.length) await pUploadAll(fp.files, id, status);
       P.at = 0; toast("Sent. The team has been notified."); pGo("ticket/" + id);
     } catch (x) { err.textContent = pErr(x); err.hidden = false; send.disabled = false; status.textContent = ""; }
   } },
-    h("div", { class: "fl" }, "What is it?", segmented(Object.entries(P_KIND).map(([k, [l]]) => [k, l]), kind, k => { kind = k; details.placeholder = HINT[k]; })),
+    h("div", { class: "fl" }, "What is it?", segmented(Object.entries(KINDS).map(([k, [l]]) => [k, l]), kind, k => { kind = k; details.placeholder = HINT[k]; })),
     label("Title", title),
     project ? label("Project", project) : null,
     label("How urgent?", prio),
     label("Details", details, "The more detail, the faster we can help. Don’t include passwords."),
     fp.el, err,
     h("div", { class: "pt-form-foot" }, status, h("a", { class: "btn ghost", href: "#p/requests" }, "Cancel"), send));
-  pAdd(v, pHead("New request", "Goes straight to your account manager and the team."), form);
+  pAdd(v, P.tester ? pHead("New report", "Goes straight to " + (d.owner ? d.owner.name : "the team") + ". You’ll see its status here and get an email when it changes.") : pHead("New request", "Goes straight to your account manager and the team."), form);
   setTimeout(() => title.focus(), 30);
 }
 
@@ -17310,17 +17433,18 @@ function pFileTile(f){
 }
 
 async function pTicket(v, d, id){
-  const { data: t, error } = await sb.rpc("portal_ticket", { p_id: id });
+  const { data: t, error } = await sb.rpc(pFn("ticket"), { p_id: id });
   if (error) throw error;
-  if (!t) { pAdd(v, pEmpty("This item isn’t available.", h("a", { class: "btn", href: "#p/requests" }, "Back to requests"))); return; }
-  const [kl, ki] = P_KIND[t.kind] || [t.kind, "bug"];
+  if (!t) { pAdd(v, pEmpty("This item isn’t available.", h("a", { class: "btn", href: "#p/requests" }, P.tester ? "Back to my reports" : "Back to requests"))); return; }
+  const [kl, ki] = pKinds()[t.kind] || [t.kind, "bug"];
   const prioL = (P_PRIORITY.find(p => p[0] === t.priority) || [, t.priority])[1];
-  pAdd(v, h("a", { class: "pt-back", href: "#p/requests" }, ic("chevronLeft", 16), "Requests"),
+  pAdd(v, h("a", { class: "pt-back", href: "#p/requests" }, ic("chevronLeft", 16), P.tester ? "My reports" : "Requests"),
     h("div", { class: "pt-head" }, h("div", {}, h("h1", {}, t.title),
-      h("div", { class: "pt-meta" }, h("span", { class: "pt-kind k-" + String(t.kind).toLowerCase() }, ic(ki, 14)), kl, pPill(P_STATUS, t.status),
+      h("div", { class: "pt-meta" }, h("span", { class: "pt-kind k-" + String(t.kind).toLowerCase() }, ic(ki, 14)), kl, pPill(pSt(), t.status),
         h("span", { class: "muted" }, [t.opened_by ? "by " + t.opened_by : "added by the team", fmtDate(String(t.created_at).slice(0, 10), true), t.project, prioL ? "Priority: " + prioL : ""].filter(Boolean).join(" · "))))));
   if (t.status === "Waiting on client") pAdd(v, h("div", { class: "pt-banner bad" }, ic("flag", 16), h("span", {}, h("b", {}, "The team is waiting for your answer. "), "Reply below to keep it moving.")));
-  if (t.status === "Resolved") pAdd(v, h("div", { class: "pt-banner ok" }, ic("check", 16), h("span", {}, h("b", {}, "Marked as resolved. "), "If it isn’t fixed for you, reply below and we’ll reopen it.")));
+  if (t.status === "Resolved") pAdd(v, P.tester ? h("div", { class: "pt-banner ok" }, ic("check", 16), h("span", {}, h("b", {}, "Marked as fixed. "), "Please retest. If it still happens, reply below and it opens again."))
+    : h("div", { class: "pt-banner ok" }, ic("check", 16), h("span", {}, h("b", {}, "Marked as resolved. "), "If it isn’t fixed for you, reply below and we’ll reopen it.")));
   pAdd(v, h("section", { class: "panel pt-desc" }, h("h3", {}, "Details"), t.description ? h("div", { class: "pt-body" }, renderRich(t.description)) : h("p", { class: "muted" }, "No details were added."),
     t.files.length ? h("div", { class: "pt-files" }, t.files.map(pFileTile)) : null));
   const thread = h("div", { class: "pt-thread" }, t.comments.length ? t.comments.map(c => h("div", { class: "pt-msg" + (c.mine ? " mine" : c.team ? " team" : "") },
@@ -17333,8 +17457,8 @@ async function pTicket(v, d, id){
     if (!body && !fp.files.length) { ta.focus(); return; }
     send.disabled = true; status.textContent = "Sending…";
     try {
-      if (body) { const { error: e1 } = await sb.rpc("portal_reply", { p_ticket: t.id, p_body: body }); if (e1) throw e1; }
-      if (fp.files.length) { await pUploadAll(fp.files, t.id, status); if (!body) await sb.rpc("portal_reply", { p_ticket: t.id, p_body: "Added " + fp.files.length + (fp.files.length === 1 ? " file." : " files.") }); }
+      if (body) { const { error: e1 } = await sb.rpc(pFn("reply"), { p_ticket: t.id, p_body: body }); if (e1) throw e1; }
+      if (fp.files.length) { await pUploadAll(fp.files, t.id, status); if (!body) await sb.rpc(pFn("reply"), { p_ticket: t.id, p_body: "Added " + fp.files.length + (fp.files.length === 1 ? " file." : " files.") }); }
       P.at = 0; toast("Sent."); pRender();
     } catch (x) { toast(pErr(x)); send.disabled = false; status.textContent = ""; }
   } }, ic("send", 15), "Send");
@@ -17600,6 +17724,8 @@ async function startSession(session){
       if (r.error) throw r.error;
       me = r.data;
     }
+    // (2026-11fh) an outside tester: the tester portal (only the reports they sent), never the workspace
+    if (me && me.tester_for){ if (!me.tester_active) { S.me = null; showScreen("inactive"); return; } await startPortal(me, true); return; }
     // someone at a client company: their portal, never the workspace
     if (me && me.client_id){ if (!me.portal_active) { S.me = null; showScreen("inactive"); return; } await startPortal(me); return; }
     if (!me || !me.is_active){ S.me = null; showScreen("inactive"); return; }
