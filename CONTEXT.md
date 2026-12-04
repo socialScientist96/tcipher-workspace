@@ -1,7 +1,7 @@
 # Tcipher Workspace — working context
 
 What this project is, how it's built and released, the rules we work by, and where things stand.
-Last updated: 4 December 2026 (code version **2026-11fh**, service-worker cache **tc-shell-v124**; 11fh not pushed yet).
+Last updated: 4 December 2026 (code version **2026-11fi**, service-worker cache **tc-shell-v125**; 11fh and 11fi not pushed yet).
 
 > This repository is public and served by GitHub Pages, so this file is readable on the web.
 > It deliberately contains **no secret values** (keys, tokens, passwords) and no personal email addresses.
@@ -109,6 +109,7 @@ Edge Functions in the repo: `push-function.ts`, `google-sync-function.ts`, `file
 
 | Version | What changed |
 |---|---|
+| 2026-11fi | Call invites to outside guests can't fail silently: a meeting with guest emails always goes to Google Calendar (the only thing that invites them), can't be saved without Google connected or by someone who can't update the organiser's event, and says who was invited; older meetings with uninvited guests show "Not invited yet" with Send invites now. |
 | 2026-11fh | **Outside testers** (not live yet): an admin invites someone from outside (Admin › Users › Outside testers), picks the projects they test and who their reports go to. They sign in to a tester portal, report bugs, suggestions and questions, and see only the reports they sent (status, and replies sent with "Reply to tester"). Reports are Support tickets (Reported via: Outside tester, no client) assigned to the chosen person. Needs `upgrade-2026-11fh.sql`, and `admin-users` + `google-sync` redeployed. |
 | 2026-11fa | Picture viewer works on laptops (zoom bar, Cmd/Ctrl + scroll and pinch, Fit width, drag; tall screenshots open at full width; file pictures use it too). Report a problem in the laptop sidebar. |
 | 2026-11ez | Install popup at the first reload on a new device (then every 5th open); "Turn on notifications" guide in the popup and on the installed app's first open. |

@@ -2171,6 +2171,8 @@ body.nb-moving,body.nb-moving *{cursor:grabbing!important;user-select:none!impor
   .nb-view .nb-title{font-size:32px}
 }
 
+.meet-guest-warn{flex:1 1 100%;display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 12px;border-radius:8px;background:var(--warn-t);color:var(--warn);font-size:var(--fs-ui)}
+.meet-guest-warn>span{flex:1 1 240px}
 /* ---------- client portal (2026-11bt) ---------- */
 .portal{min-height:100vh;background:#fff;color:var(--ink)}
 .portal a.btn,.portal a.btn:hover{text-decoration:none}
@@ -4279,9 +4281,34 @@ const MOD = {
     sort: (a, b) => (a.meeting_date + (a.start_time || "")).localeCompare(b.meeting_date + (b.start_time || "")),
     views: [["upcoming","Upcoming"], ["past","Past"], ["demos","Demos"]],
     viewFilter: (r, v) => { if (v === "demos") return r.kind === "Sales demo"; const rep = r.repeat && r.repeat !== "Does not repeat"; return v === "past" ? (!rep && r.meeting_date < today()) : (rep || r.meeting_date >= today()); },
+    validate: d => {
+      const raw = (d.guest_emails || []).map(e => String(e || "").trim()).filter(Boolean);
+      const bad = raw.find(e => !/^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/.test(e));
+      if (bad) return "“" + bad + "” doesn’t look like an email address.";
+      const old = d.id ? byId("meetings", d.id) : null;
+      const todo = guestsToInvite(d, old);
+      if (!todo.length) return null;
+      const who = todo.join(", ");
+      if (!googleOn()) return "Guests from outside the company get their invite from Google Calendar, which isn’t set up in this workspace. Remove " + who + ", or ask an admin to set up Google.";
+      if (old && old.google_event_id) {
+        if (!mayUpdateGoogleEvent(old)) return "The invite to " + who + " would come from " + (pname(old.google_owner) || "the organiser") + "’s Google Calendar. Ask them, the person who created this meeting, or an admin to add the guest.";
+        if (old.google_owner === S.me.id && !googleConnected()) return "Your Google sign-in has expired, so " + who + " can’t be invited. Connect Google again (Home › Connect Google), then save.";
+        return null;
+      }
+      if (!googleConnected()) return "Guests from outside the company get their invite from Google Calendar, and your Google isn’t connected, so " + who + " wouldn’t get anything. Connect Google (Home › Connect Google) and save again, or remove the guest emails.";
+      return null;
+    },
     actions: (rec) => {
       const out = [];
       const day = occursOn(rec, today()) ? today() : null;
+      // (2026-11fi) saved before guests had to go through Google: they were never invited
+      const missed = !rec.google_event_id ? guestsToInvite(rec, null) : [];
+      if (missed.length) out.push(h("div", { class: "meet-guest-warn", role: "status" }, h("span", {}, h("b", {}, "Not invited yet: "), missed.join(", "), ". Guests from outside get their invite from Google Calendar, and this meeting isn’t in it."),
+        googleOn() && googleConnected() ? h("button", { type: "button", class: "btn sm pri", onclick: async e => {
+          const b = e.currentTarget; b.disabled = true; b.textContent = "Sending…";
+          try { await syncMeetingToGoogle(rec); toast("Added to Google Calendar. Invite sent to " + missed.join(", ") + "."); closeDlg(); openRecord("meetings", rec.id); }
+          catch (err) { fail(err, "Google Calendar refused it"); b.disabled = false; b.textContent = "Send invites now"; }
+        } }, "Send invites now") : h("span", { class: "muted" }, googleOn() ? "Connect Google (Home › Connect Google) to send them." : "Google isn’t set up in this workspace.")));
       if (meetUrl(rec)) out.push(h("b", { style: "flex:1" }, day ? (isScrum(rec) ? "Morning scrum is on today" : "This meeting is on today") : "Meeting link ready"), joinButton(rec, day || rec.meeting_date));
       if (rec.google_html_link) out.push(h("a", { class: "btn", href: rec.google_html_link, target: "_blank", rel: "noopener" }, "Open in Google Calendar"));
       out.push(...meetingNotesActions(rec));
@@ -4300,11 +4327,18 @@ const MOD = {
     after: async (rec, prev, extra) => {
       if (!prev) notify(rec.attendees, "Meeting: " + rec.title, (rec.repeat && rec.repeat !== "Does not repeat" ? repeatText(rec) + " from " : "") + fmtDate(rec.meeting_date) + (rec.start_time ? " at " + fmtTimeOfDay(rec.start_time) : ""), "meetings", rec.id);
       // an event already in Google is kept in step by whoever may edit it (the server uses the organiser's calendar)
-      const keepInSync = !!(rec.google_event_id && rec.google_owner && (rec.google_owner === S.me.id || rec.created_by === S.me.id || isAdmin()));
-      if (googleOn() && (keepInSync || (googleConnected() && extra && extra._google))){
-        try { const saved = await syncMeetingToGoogle(rec); toast(keepInSync ? "Google Calendar updated. Attendees were notified." : saved && saved.link ? "Added to Google Calendar with a Meet link. Invites sent." : "Added to Google Calendar."); rerender(); }
-        catch (e) { fail(e, "Saved here, but not in Google Calendar"); }
-      }
+      const keepInSync = mayUpdateGoogleEvent(rec);
+      // (2026-11fi) outside guests are only invited through Google, so a meeting with guests always goes there
+      const invite = guestsToInvite(rec, prev);
+      if (googleOn() && (keepInSync || (googleConnected() && ((extra && extra._google) || invite.length)))){
+        try {
+          const saved = await syncMeetingToGoogle(rec);
+          const toGuests = invite.length ? " Invite sent to " + invite.join(", ") + " from your Google Calendar." : "";
+          toast(keepInSync ? "Google Calendar updated. Attendees were notified." + toGuests : saved && saved.link ? "Added to Google Calendar with a Meet link. Invites sent." + toGuests : "Added to Google Calendar." + toGuests);
+          rerender();
+        }
+        catch (e) { fail(e, invite.length ? "Saved here, but Google Calendar refused it, so " + invite.join(", ") + " wasn’t invited" : "Saved here, but not in Google Calendar"); }
+      } else if (invite.length) toast("Saved, but " + invite.join(", ") + " wasn’t invited: Google Calendar isn’t connected.");
     },
     beforeDelete: async (rec) => {
       if (!rec.google_event_id) return;
@@ -6904,6 +6938,17 @@ setInterval(async () => {
   syncGoogleNow(true);
 }, 15 * 60000);
 
+// (2026-11fi) outside guests are invited only by Google Calendar (the workspace never emails them itself). These say which
+// guests still need their invite, so a meeting can't be saved with guests who silently get nothing.
+const guestList = m => [...new Set(((m && m.guest_emails) || []).map(e => String(e || "").trim().toLowerCase()).filter(Boolean))];
+const meetingAhead = m => !!m && ((m.repeat && m.repeat !== "Does not repeat") || !m.meeting_date || m.meeting_date >= today());
+// guests who haven't had an invite: all of them until the meeting is in Google, then only newly added ones
+function guestsToInvite(m, old){
+  const all = guestList(m); if (!all.length || !meetingAhead(m)) return [];
+  if (!old || !old.google_event_id) return all;
+  const had = new Set(guestList(old)); return all.filter(e => !had.has(e));
+}
+const mayUpdateGoogleEvent = m => !!(m && m.google_event_id && m.google_owner && (m.google_owner === S.me.id || m.created_by === S.me.id || isAdmin()));
 async function syncMeetingToGoogle(m){ const r = await callGoogle("save_event", { meeting_id: m.id }); if (r && r.meeting) upsertCache("meetings", r.meeting); return r && r.meeting; }
 async function deleteGoogleEvent(m){ if (googleOn() && m.google_event_id) await callGoogle("delete_event", { meeting_id: m.id }); }
 async function importMeetJoins(m){ const r = await callGoogle("import_joins", { meeting_id: m.id }); await Promise.all([load("meeting_joins", true), load("attendance", true)]); return r; }
@@ -13203,7 +13248,7 @@ window.__statusTest = { paint: () => paintStatus(), tick: () => activityTick(), 
    Problem reporting: automatic error capture, a "Report a problem" button,
    and Admin panel › Problems (with "Copy for Claude")
    --------------------------------------------------------------------- */
-const APP_VERSION = "2026-11fh";
+const APP_VERSION = "2026-11fi";
 const CRUMBS = [];                                   // the last things this person did, sent with a report
 function crumb(t){ CRUMBS.push({ t: new Date().toISOString(), s: String(t).slice(0, 120) }); if (CRUMBS.length > 25) CRUMBS.shift(); }
 window.addEventListener("hashchange", () => crumb("opened " + (location.hash.slice(1) || "dashboard")));
