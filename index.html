@@ -3042,6 +3042,9 @@ html:has(#content .chat),html:has(#content .chat) body{overscroll-behavior-y:non
    Supabase › Project Settings › API Keys (or the “Connect” button).
    ===================================================================== */
 const SUPABASE_URL = "https://pfdnziybqaumnofjknsj.supabase.co";        // e.g. https://abcdefghijk.supabase.co
+// (2026-11fk) a relay for networks that block *.supabase.co (a Cloudflare Worker, see cloudflare-worker/). A device switches
+// to it only when supabase.co can't be reached but the relay can, and remembers that; everyone else talks to supabase.co.
+const SUPABASE_RELAY = "https://tcipher-api.tcipher.workers.dev";
 const SUPABASE_KEY = "sb_publishable_pqodY5Y9HWb0dsYTJy4CnA_c6nzCJ1q";    // sb_publishable_… (or the legacy “anon” key). Never the secret / service_role key.
 // Optional: Google Calendar + Meet. Paste the OAuth Client ID from Google Cloud (ends in .apps.googleusercontent.com).
 const GOOGLE_CLIENT_ID = "274420128463-3gb9uq3ijtoo9aelt9qskho7ibjkaser.apps.googleusercontent.com";
@@ -3592,7 +3595,7 @@ function refreshAvatars(id){
   });
 }
 function avatarImg(p){
-  const img = h("img", { src: p.avatar_url, alt: "", loading: "lazy", decoding: "async" });
+  const img = h("img", { src: toRelay(p.avatar_url), alt: "", loading: "lazy", decoding: "async" });   // saved as a supabase.co address
   img.addEventListener("error", () => { const av = img.parentNode; if (av) { av.classList.remove("photo"); img.replaceWith(document.createTextNode(initials(p.full_name))); } });
   return img;
 }
@@ -3796,7 +3799,7 @@ async function filesFn(action, qs, opts){
   opts = opts || {};
   const { data } = await sb.auth.getSession();
   const token = data && data.session ? data.session.access_token : "";
-  const res = await fetch(SUPABASE_URL + "/functions/v1/files?action=" + action + (qs || ""), {
+  const res = await fetch(toRelay(SUPABASE_URL + "/functions/v1/files?action=" + action + (qs || "")), {
     method: opts.method || "POST", body: opts.body,
     headers: Object.assign({ Authorization: "Bearer " + token, apikey: SUPABASE_KEY }, opts.headers || {}) });
   let j = null; try { j = await res.json(); } catch (e) {}
@@ -6722,6 +6725,7 @@ function photoPicker(){
         const up = await sb.storage.from("avatars").upload(path, blob, { contentType: "image/jpeg", upsert: false, cacheControl: "31536000" });
         if (up.error) throw up.error;
         url = sb.storage.from("avatars").getPublicUrl(path).data.publicUrl;
+        if (SUPABASE_RELAY && url.startsWith(SUPABASE_RELAY)) url = SUPABASE_URL + url.slice(SUPABASE_RELAY.length);   // (2026-11fk) always saved as the supabase.co address
       }
       const row = await updateRow("profiles", S.me.id, { avatar_url: url });
       S.me = Object.assign({}, S.me, row); upsertCache("profiles", S.me);
@@ -11035,7 +11039,7 @@ async function utFlush(leave){
     // the page may be closing: a request the browser finishes on its own. What it carried stays saved here until the next
     // send confirms it (sending a minute twice changes nothing).
     if (!UT.token) return;
-    try { fetch(SUPABASE_URL + "/rest/v1/rpc/usage_flush", { method: "POST", keepalive: true, body: JSON.stringify(body),
+    try { fetch(toRelay(SUPABASE_URL + "/rest/v1/rpc/usage_flush"), { method: "POST", keepalive: true, body: JSON.stringify(body),
       headers: { apikey: SUPABASE_KEY, Authorization: "Bearer " + UT.token, "Content-Type": "application/json" } }).catch(() => {}); } catch (e) {}
     return;
   }
@@ -13248,7 +13252,7 @@ window.__statusTest = { paint: () => paintStatus(), tick: () => activityTick(), 
    Problem reporting: automatic error capture, a "Report a problem" button,
    and Admin panel › Problems (with "Copy for Claude")
    --------------------------------------------------------------------- */
-const APP_VERSION = "2026-11fj";
+const APP_VERSION = "2026-11fk";
 const CRUMBS = [];                                   // the last things this person did, sent with a report
 function crumb(t){ CRUMBS.push({ t: new Date().toISOString(), s: String(t).slice(0, 120) }); if (CRUMBS.length > 25) CRUMBS.shift(); }
 window.addEventListener("hashchange", () => crumb("opened " + (location.hash.slice(1) || "dashboard")));
@@ -18114,7 +18118,38 @@ function netPaint(){
   NET.bar.replaceChildren(h("span", { class: "nb-dot", "aria-hidden": "true" }), off ? "You’re offline. Changes can’t be saved until you’re back online." : "Slow connection… still working on it.");
 }
 window.addEventListener("online", netPaint); window.addEventListener("offline", netPaint);
+/* ---------- the relay (2026-11fk) ---------- */
+const RELAY_KEY = "tc-relay";
+let relayOn = false;
+try { relayOn = !!SUPABASE_RELAY && localStorage.getItem(RELAY_KEY) === "1"; } catch (e) {}
+const toRelay = u => relayOn && typeof u === "string" && u.startsWith(SUPABASE_URL) ? SUPABASE_RELAY + u.slice(SUPABASE_URL.length) : u;
+const reachable = async base => { try { const r = await fetch(base + "/auth/v1/health", { headers: { apikey: SUPABASE_KEY }, cache: "no-store", signal: AbortSignal.timeout(8000) }); return r.status > 0; } catch (e) { return false; } };
+let relayProbe = null;
+// supabase.co didn't answer at all: if the relay does, use it from now on (on this device)
+function tryRelay(){
+  if (!SUPABASE_RELAY || relayOn || navigator.onLine === false) return Promise.resolve(false);
+  return relayProbe = relayProbe || (async () => {
+    const [direct, relay] = await Promise.all([reachable(SUPABASE_URL), reachable(SUPABASE_RELAY)]);
+    if (!direct && relay) { relayOn = true; try { localStorage.setItem(RELAY_KEY, "1"); } catch (e) {} return true; }
+    relayProbe = null; return false;
+  })();
+}
+// on the relay: once a day, check whether supabase.co works again here (then the next start goes direct)
+if (relayOn) setTimeout(async () => { try { if (Date.now() - (+localStorage.getItem(RELAY_KEY + "-checked") || 0) < 864e5) return; localStorage.setItem(RELAY_KEY + "-checked", String(Date.now())); if (await reachable(SUPABASE_URL)) localStorage.removeItem(RELAY_KEY); } catch (e) {} }, 30000);
 async function netFetch(input, init){
+  init = init || {};
+  if (relayOn && typeof input === "string") input = toRelay(input);
+  else if (relayOn && input && input.url && input.url.startsWith(SUPABASE_URL)) input = new Request(toRelay(input.url), input);
+  try { return await netFetch1(input, init); }
+  catch (e) {
+    // a network failure (not a slow answer, not a cancel) on the way to supabase.co: try the relay once
+    const u = typeof input === "string" ? input : (input && input.url) || "";
+    if (!relayOn && u.startsWith(SUPABASE_URL) && !e.netSlow && !(init.signal && init.signal.aborted) && /Failed to fetch|NetworkError|Load failed|network connection was lost|ERR_/i.test(String(e && e.message)) && await tryRelay())
+      return netFetch1(typeof input === "string" ? toRelay(input) : new Request(toRelay(u), input), init);
+    throw e;
+  }
+}
+async function netFetch1(input, init){
   init = init || {};
   const url = typeof input === "string" ? input : (input && input.url) || String(input || "");
   const method = String(init.method || (input && input.method) || "GET").toUpperCase();
@@ -18176,7 +18211,9 @@ async function init(){
     setItem: (k, v) => { try { A.authSet(k, v); } catch (e) {} try { localStorage.setItem(k, v); } catch (e) {} },
     removeItem: k => { try { A.authRemove(k); } catch (e) {} try { localStorage.removeItem(k); } catch (e) {} }
   } : undefined;
-  sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, Object.assign({ realtime: { worker: true }, global: { fetch: netFetch } }, authStorage ? { auth: { storage: authStorage } } : {}));   // keep-alive runs in a worker, so background tabs aren’t disconnected
+  // (2026-11fk) on the relay, live updates and files go through it too; the sign-in is kept under the same name either way
+  const authOpts = Object.assign({ storageKey: "sb-" + new URL(SUPABASE_URL).hostname.split(".")[0] + "-auth-token" }, authStorage ? { storage: authStorage } : {});
+  sb = window.supabase.createClient(relayOn ? SUPABASE_RELAY : SUPABASE_URL, SUPABASE_KEY, { realtime: { worker: true }, global: { fetch: netFetch }, auth: authOpts });   // keep-alive runs in a worker, so background tabs aren’t disconnected
   let started = null;
   sb.auth.onAuthStateChange((evt, session) => {
     if (session && session.access_token) UT.token = session.access_token;   // for the time-tracking send as a page closes

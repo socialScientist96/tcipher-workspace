@@ -1,0 +1,6 @@
+# Relay to the workspace's Supabase project, for networks that block *.supabase.co (2026-11fk).
+# Deploy: npx wrangler deploy   (from this folder, after npx wrangler login)
+name = "tcipher-api"
+main = "src/index.js"
+compatibility_date = "2025-06-01"
+workers_dev = true
