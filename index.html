@@ -13248,7 +13248,7 @@ window.__statusTest = { paint: () => paintStatus(), tick: () => activityTick(), 
    Problem reporting: automatic error capture, a "Report a problem" button,
    and Admin panel › Problems (with "Copy for Claude")
    --------------------------------------------------------------------- */
-const APP_VERSION = "2026-11fi";
+const APP_VERSION = "2026-11fj";
 const CRUMBS = [];                                   // the last things this person did, sent with a report
 function crumb(t){ CRUMBS.push({ t: new Date().toISOString(), s: String(t).slice(0, 120) }); if (CRUMBS.length > 25) CRUMBS.shift(); }
 window.addEventListener("hashchange", () => crumb("opened " + (location.hash.slice(1) || "dashboard")));
@@ -17917,6 +17917,13 @@ function endSession(){
   closeDlg(); showScreen("login");
 }
 
+// (2026-11fj) the sign-in server couldn't be reached at all: say so, so nobody resets a password that was never the problem
+// (some mobile networks and DNS providers block the database's address; Wi-Fi or Private DNS gets round it)
+function signInNetMsg(m){
+  if (!/Failed to fetch|NetworkError|Load failed|network connection was lost|ERR_|fetch failed/i.test(String(m || ""))) return "";
+  if (navigator.onLine === false) return "You’re offline. Connect to the internet and try again.";
+  return "This network can’t reach the Tcipher server, so the password wasn’t checked (it isn’t the problem). Switch to Wi‑Fi or another network and try again. On Android you can also set Settings › Network › Private DNS to dns.google.";
+}
 async function signIn(){
   const email = $("loginEmail").value.trim(), password = $("loginPass").value, e = $("loginErr");
   e.hidden = true;
@@ -17928,7 +17935,7 @@ async function signIn(){
   $("loginBtn").disabled = false;
   captchaReset();                      // each check works once
   if (error && /captcha/i.test(error.message)) { e.textContent = "The security check didn’t pass. Wait for it to finish, then try again."; e.hidden = false; return; }
-  if (error){ e.textContent = /invalid/i.test(error.message) ? "That email and password don’t match. Ask your admin to check your account." : /banned|disabled/i.test(error.message) ? "Your account is turned off. Contact your admin." : error.message; e.hidden = false; }
+  if (error){ e.textContent = signInNetMsg(error.message) || (/invalid/i.test(error.message) ? "That email and password don’t match. Ask your admin to check your account." : /banned|disabled/i.test(error.message) ? "Your account is turned off. Contact your admin." : error.message); e.hidden = false; }
 }
 async function forgot(){
   const email = $("loginEmail").value.trim();
@@ -17937,7 +17944,7 @@ async function forgot(){
   const { error } = await sb.auth.resetPasswordForEmail(email, Object.assign({ redirectTo: location.href.split("#")[0] }, captchaOn() ? { captchaToken: CAP.token } : {}));
   captchaReset();
   $("loginErr").hidden = false;
-  $("loginErr").textContent = error ? error.message : "If that email has an account, a reset link is on its way. You can also ask your admin to set a new password.";
+  $("loginErr").textContent = error ? (signInNetMsg(error.message) || error.message) : "If that email has an account, a reset link is on its way. You can also ask your admin to set a new password.";
 }
 function openRecoveryDialog(){
   const pw = h("input", { class: "in", type: "password", autocomplete: "new-password" });
