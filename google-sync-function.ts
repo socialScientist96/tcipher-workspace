@@ -790,7 +790,7 @@ async function checkReplies(userId: string): Promise<{ found: number; checked: n
 
 
 /* ---------------- notification emails (the company sending mailbox) ----------------
-   An admin connects one mailbox (notifications@tcipher.com) once. From 10 am to 10 pm India time (the "replies_all" job):
+   An admin connects one mailbox (notifications@tcipher.com) once. From 10 am to 10 pm India time, and for chat messages at night too (the "replies_all" job):
    - unread notifications (chat messages create them too) that are over 2 minutes old are emailed to people
      who haven't been active in the app for 2 minutes, as each person chose in My profile
      ("all", "direct" = direct/group messages and @tags only, "off"); to their work email and personal email;
@@ -849,9 +849,9 @@ async function disconnectSender() {
 // the reply address for one email: notifications+<token>@tcipher.com
 const replyAddress = (sender: string, token: string) => { const [local, domain] = sender.split("@"); return local + "+" + token + "@" + domain; };
 const isDirect = (n: Any) => n.tbl === "chat" || /tagged you|mentioned you/i.test(String(n.title || ""));
-/* (2026-11fl) quiet hours: no notification emails from 10 pm to 10 am India time. What came in overnight and is still
-   unread goes out at 10 am as one summary email per person (or later in the day, once they've been away from the
-   workspace for a few minutes; nothing is sent while they're in it). */
+/* (2026-11fl) quiet hours: from 10 pm to 10 am India time only chat messages are emailed (2026-11fm), as usual.
+   Everything else that came in overnight and is still unread goes out at 10 am as one summary email per person (or
+   later in the day, once they've been away from the workspace for a few minutes; nothing is sent while they're in it). */
 const QUIET_FROM = 22, QUIET_TO = 10;
 const NIGHT_LEAD_MIN = 10;   // the summary also takes what came in just before 10 pm and hadn't gone out yet
 const istHour = (d: Date) => Number(new Intl.DateTimeFormat("en-GB", { timeZone: TZ, hour: "2-digit", hourCycle: "h23" }).format(d));
@@ -895,18 +895,22 @@ function mailFooter(portal: boolean, tester: boolean) {
 }
 async function sendPendingEmails(row: Any, token: string) {
   const now = Date.now(), cutoff = new Date(now - 2 * 60000).toISOString(), oldest = new Date(now - 3 * 3600e3).toISOString();   // older unread items aren't emailed late
-  if (isQuiet(new Date(now))) return 0;   // (2026-11fl) 10 pm to 10 am: nothing goes out
+  const quiet = isQuiet(new Date(now));   // (2026-11fl) 10 pm to 10 am: only chat messages go out (2026-11fm)
   const day = today();
   let count = row.sent_day === day ? row.sent_count || 0 : 0;
   if (count >= MAIL_DAILY_CAP) return 0;
   let sent = 0;
-  // first, last night's summaries
-  try { const s = await sendNightSummaries(row, token, day, Math.min(MAIL_BATCH, MAIL_DAILY_CAP - count)); sent += s; count += s; }
-  catch (e) { await db.from("mail_sender").update({ last_error: "Overnight summary failed: " + String((e as Error)?.message || e).slice(0, 200) }).eq("id", 1); }
-  // then single emails, for what came in since 10 am (anything earlier belongs to the summary)
-  const since = oldest > istAt(day, QUIET_TO) ? oldest : istAt(day, QUIET_TO);
-  const list = sent >= MAIL_BATCH ? [] : must(await db.from("notifications").select("*").eq("is_read", false).is("emailed_at", null).eq("email_status", "")
-    .lt("created_at", cutoff).gt("created_at", since).order("created_at", { ascending: true }).limit(MAIL_BATCH * 3)) || [];
+  // in the day, first last night's summaries
+  if (!quiet) {
+    try { const s = await sendNightSummaries(row, token, day, Math.min(MAIL_BATCH, MAIL_DAILY_CAP - count)); sent += s; count += s; }
+    catch (e) { await db.from("mail_sender").update({ last_error: "Overnight summary failed: " + String((e as Error)?.message || e).slice(0, 200) }).eq("id", 1); }
+  }
+  // then single emails: in the day, what came in since 10 am (anything earlier belongs to the summary); at night, chat messages only
+  const since = quiet || oldest > istAt(day, QUIET_TO) ? oldest : istAt(day, QUIET_TO);
+  let q = db.from("notifications").select("*").eq("is_read", false).is("emailed_at", null).eq("email_status", "")
+    .lt("created_at", cutoff).gt("created_at", since);
+  if (quiet) q = q.eq("tbl", "chat");
+  const list = sent >= MAIL_BATCH ? [] : must(await q.order("created_at", { ascending: true }).limit(MAIL_BATCH * 3)) || [];
   const ctx = list.length ? await mailPeople(list) : null;
   const canReply = String(row.scopes || "").includes("gmail.readonly");
   for (const n of list) {
@@ -945,7 +949,8 @@ async function sendPendingEmails(row: Any, token: string) {
   if (sent) await db.from("mail_sender").update({ sent_day: day, sent_count: count, last_sent_at: new Date().toISOString(), last_error: "" }).eq("id", 1);
   return sent;
 }
-/* (2026-11fl) one email per person with everything still unread from last night (9:50 pm to 10 am India time).
+/* (2026-11fl) one email per person with everything still unread from last night (9:50 pm to 10 am India time):
+   the notifications held back overnight, and any chat message that wasn't emailed at night (e.g. they were in the workspace).
    Sent from 10 am, once they aren't in the workspace; up to `room` emails per run. No reply-by-email (it covers many items). */
 const SUMMARY_SHOWN = 50;
 async function sendNightSummaries(row: Any, token: string, day: string, room: number) {
@@ -981,10 +986,10 @@ async function sendNightSummaries(row: Any, token: string, day: string, room: nu
     const where = portal ? "your " + (tester ? "tester" : "client") + " portal" : "the workspace";
     const lines = items2.slice(0, SUMMARY_SHOWN).map((n, i) => "\n\n" + (i + 1) + ". " + String(n.title || "Notification") + "  (" + hm(n.created_at) + ")" +
       (n.body ? "\n" + String(n.body).replace(/\s+/g, " ").slice(0, 300) : "") + (n.tbl && n.entity_id ? "\nOpen: " + openLink(n) : ""));
-    const text = ["While notification emails were paused overnight (10 pm to 10 am), you got " + (N === 1 ? "1 notification" : N + " notifications") + " you haven’t read yet:",
+    const text = ["Overnight (10 pm to 10 am) you got " + (N === 1 ? "1 notification" : N + " notifications") + " you haven’t read yet:",
       ...lines, N > SUMMARY_SHOWN ? "\n\n…and " + (N - SUMMARY_SHOWN) + " more in " + where + "." : "",
       "\n\nOpen " + where + ": " + APP_URL,
-      "\n\nNotification emails pause from 10 pm to 10 am India time. What arrives then comes together in one summary at 10 am.",
+      "\n\nFrom 10 pm to 10 am India time only chat messages are emailed right away. Everything else from the night comes together in one summary at 10 am.",
       mailFooter(portal, tester)].join("");
     const subject = "Overnight summary: " + (N === 1 ? "1 notification" : N + " notifications");
     try {
