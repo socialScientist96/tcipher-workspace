@@ -6139,7 +6139,7 @@ function openMyProfile(){
       h("div", { class: "full section", style: "margin-top:4px" }, h("h3", {}, "Two-step sign-in"), mfaCard()),
       h("div", { class: "full section", style: "margin-top:4px" }, h("h3", {}, "Phone and desktop notifications"), pushCard()),
       h("div", { class: "full section", style: "margin-top:4px" }, h("h3", {}, "Emails when you’re away")),
-      h("label", { class: "fl full" }, "Email me", emailPref, h("span", { class: "hint" }, "When you’re offline and haven’t read it for 2 minutes. From notifications@tcipher.com.")),
+      h("label", { class: "fl full" }, "Email me", emailPref, h("span", { class: "hint" }, "When you’re offline and haven’t read it for 2 minutes. Paused from 10 pm to 10 am: what comes in overnight arrives as one summary at 10 am. From notifications@tcipher.com.")),
       h("label", { class: "fl" }, "Also send to my personal email", personal, h("span", { class: "hint" }, "Optional. Only you and admins can see it.")),
       h("div", { class: "full section", style: "margin-top:4px" }, h("h3", {}, "Google Calendar and Meet"), googleCard()),
       h("div", { class: "full section", style: "margin-top:4px" }, h("h3", {}, "Sounds"),
@@ -7044,7 +7044,7 @@ function mailSenderPanel(){
     let st = null;
     try { st = ok(await sb.rpc("mail_sender_status")); } catch (e) { box.replaceChildren(h("h2", {}, "Notification emails"), h("p", { class: "err" }, "Couldn’t check the sending mailbox: " + friendly(e) + " (Has upgrade-2026-11aa.sql been run?)")); return; }
     const kids = [h("h2", {}, "Notification emails"),
-      h("p", { class: "muted", style: "margin-top:0" }, "When someone is offline and hasn’t read a message or notification for 2 minutes, it’s emailed to them. Each person chooses what they get in My profile.")];
+      h("p", { class: "muted", style: "margin-top:0" }, "When someone is offline and hasn’t read a message or notification for 2 minutes, it’s emailed to them. No emails from 10 pm to 10 am India time: what comes in overnight and is still unread goes to each person as one summary at 10 am. Each person chooses what they get in My profile.")];
     if (!st || !st.email){
       kids.push(h("p", {}, pill("Not sending", "bad"), " No sending mailbox is connected, so no emails go out."),
         h("ol", { class: "muted", style: "font-size:13.5px;margin:6px 0 10px;padding-left:20px" },
@@ -13252,7 +13252,7 @@ window.__statusTest = { paint: () => paintStatus(), tick: () => activityTick(), 
    Problem reporting: automatic error capture, a "Report a problem" button,
    and Admin panel › Problems (with "Copy for Claude")
    --------------------------------------------------------------------- */
-const APP_VERSION = "2026-11fk";
+const APP_VERSION = "2026-11fl";
 const CRUMBS = [];                                   // the last things this person did, sent with a report
 function crumb(t){ CRUMBS.push({ t: new Date().toISOString(), s: String(t).slice(0, 120) }); if (CRUMBS.length > 25) CRUMBS.shift(); }
 window.addEventListener("hashchange", () => crumb("opened " + (location.hash.slice(1) || "dashboard")));

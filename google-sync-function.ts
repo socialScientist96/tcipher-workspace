@@ -790,7 +790,7 @@ async function checkReplies(userId: string): Promise<{ found: number; checked: n
 
 
 /* ---------------- notification emails (the company sending mailbox) ----------------
-   An admin connects one mailbox (notifications@tcipher.com) once. Every 2 minutes (the "replies_all" job):
+   An admin connects one mailbox (notifications@tcipher.com) once. From 10 am to 10 pm India time (the "replies_all" job):
    - unread notifications (chat messages create them too) that are over 2 minutes old are emailed to people
      who haven't been active in the app for 2 minutes, as each person chose in My profile
      ("all", "direct" = direct/group messages and @tags only, "off"); to their work email and personal email;
@@ -849,14 +849,17 @@ async function disconnectSender() {
 // the reply address for one email: notifications+<token>@tcipher.com
 const replyAddress = (sender: string, token: string) => { const [local, domain] = sender.split("@"); return local + "+" + token + "@" + domain; };
 const isDirect = (n: Any) => n.tbl === "chat" || /tagged you|mentioned you/i.test(String(n.title || ""));
-async function sendPendingEmails(row: Any, token: string) {
-  const now = Date.now(), cutoff = new Date(now - 2 * 60000).toISOString(), oldest = new Date(now - 3 * 3600e3).toISOString();   // older unread items aren't emailed late
-  const day = today();
-  let count = row.sent_day === day ? row.sent_count || 0 : 0;
-  if (count >= MAIL_DAILY_CAP) return 0;
-  const list = must(await db.from("notifications").select("*").eq("is_read", false).is("emailed_at", null).eq("email_status", "")
-    .lt("created_at", cutoff).gt("created_at", oldest).order("created_at", { ascending: true }).limit(MAIL_BATCH * 3)) || [];
-  if (!list.length) return 0;
+/* (2026-11fl) quiet hours: no notification emails from 10 pm to 10 am India time. What came in overnight and is still
+   unread goes out at 10 am as one summary email per person (or later in the day, once they've been away from the
+   workspace for a few minutes; nothing is sent while they're in it). */
+const QUIET_FROM = 22, QUIET_TO = 10;
+const NIGHT_LEAD_MIN = 10;   // the summary also takes what came in just before 10 pm and hadn't gone out yet
+const istHour = (d: Date) => Number(new Intl.DateTimeFormat("en-GB", { timeZone: TZ, hour: "2-digit", hourCycle: "h23" }).format(d));
+const isQuiet = (d: Date) => { const h = istHour(d); return h >= QUIET_FROM || h < QUIET_TO; };
+// a clock time in India on a given day, as an exact moment (India is UTC+5:30 all year)
+const istAt = (day: string, hh: number, mm = 0) => new Date(Date.parse(day + "T00:00:00Z") + (hh * 60 + mm - 330) * 60000).toISOString();
+// the people behind a batch of notifications: profiles, personal emails, when they were last in the workspace, muted chats
+async function mailPeople(list: Any[]) {
   const ids = [...new Set(list.map((n: Any) => n.user_id))];
   const people = new Map<string, Any>((must(await db.from("profiles").select("*").in("id", ids)) || []).map((p: Any) => [p.id, p]));
   const personal = new Map<string, string>((must(await db.from("profile_private").select("user_id,personal_email").in("user_id", ids)) || []).map((p: Any) => [p.user_id, p.personal_email]));
@@ -864,26 +867,56 @@ async function sendPendingEmails(row: Any, token: string) {
   // muted conversations: no emails either (same rule as push — only @mentions still come through) (2026-11dh)
   const chatIds = [...new Set(list.filter((n: Any) => n.tbl === "chat" && n.entity_id).map((n: Any) => n.entity_id))];
   const muted = new Set<string>(chatIds.length ? (must(await db.from("chat_mutes").select("user_id,channel_id").in("user_id", ids).in("channel_id", chatIds)) || []).map((m: Any) => m.user_id + "|" + m.channel_id) : []);
-  const canReply = String(row.scopes || "").includes("gmail.readonly");
+  return { people, personal, seen, muted };
+}
+type MailPeople = Awaited<ReturnType<typeof mailPeople>>;
+const portalOf = (p: Any) => { const client = !!(p && p.client_id && p.portal_active), tester = !!(p && p.tester_for && p.tester_active); return { portal: client || tester, tester }; };
+// "" = email it; "wait" = they're in the workspace right now, try again later; anything else = never email it (saved as the reason)
+function mailVerdict(n: Any, ctx: MailPeople, now: number): string {
+  const p = ctx.people.get(n.user_id);
+  if (!p || (!p.is_active && !portalOf(p).portal)) return "skipped: inactive";
+  const pref = p.email_notifications || "all";
+  if (pref === "off") return "skipped: off";
+  if (pref === "direct" && !isDirect(n)) return "skipped: not direct";
+  if (n.tbl === "chat" && ctx.muted.has(n.user_id + "|" + n.entity_id) && !/mentioned you|tagged you/i.test(String(n.title || ""))) return "skipped: muted";
+  const last = ctx.seen.get(n.user_id);
+  // they're in the app: they'll see it there. (2026-11ec) "last seen" is saved on opening, leaving and every 5 minutes, so
+  // anything in the last 6 minutes means they're there (or only just left: the email follows on a later run if it's still unread)
+  if (last && last > new Date(now - 6 * 60000).toISOString()) return "wait";
+  if (!addressesOf(n.user_id, ctx).length) return "skipped: no address";
+  return "";
+}
+const addressesOf = (uid: string, ctx: MailPeople) => { const p = ctx.people.get(uid) || {};
+  return [...new Set([p.email, ctx.personal.get(uid)].map((x) => String(x || "").trim().toLowerCase()).filter((x) => /^[^@\s<>"]+@[^@\s<>"]+\.[^@\s<>"]+$/.test(x)))]; };
+const openLink = (n: Any) => APP_URL + (n.tbl && n.entity_id ? "#open/" + encodeURIComponent(n.tbl) + "/" + encodeURIComponent(n.entity_id) : "");
+function mailFooter(portal: boolean, tester: boolean) {
+  return portal ? "\n\n—\nYou get these emails from the Tcipher " + (tester ? "tester" : "client") + " portal. Change them in the portal under Profile › Email updates."
+    : "\n\n—\nYou get these emails because you weren’t in the workspace. Change what you get in My profile › Notification emails.";
+}
+async function sendPendingEmails(row: Any, token: string) {
+  const now = Date.now(), cutoff = new Date(now - 2 * 60000).toISOString(), oldest = new Date(now - 3 * 3600e3).toISOString();   // older unread items aren't emailed late
+  if (isQuiet(new Date(now))) return 0;   // (2026-11fl) 10 pm to 10 am: nothing goes out
+  const day = today();
+  let count = row.sent_day === day ? row.sent_count || 0 : 0;
+  if (count >= MAIL_DAILY_CAP) return 0;
   let sent = 0;
+  // first, last night's summaries
+  try { const s = await sendNightSummaries(row, token, day, Math.min(MAIL_BATCH, MAIL_DAILY_CAP - count)); sent += s; count += s; }
+  catch (e) { await db.from("mail_sender").update({ last_error: "Overnight summary failed: " + String((e as Error)?.message || e).slice(0, 200) }).eq("id", 1); }
+  // then single emails, for what came in since 10 am (anything earlier belongs to the summary)
+  const since = oldest > istAt(day, QUIET_TO) ? oldest : istAt(day, QUIET_TO);
+  const list = sent >= MAIL_BATCH ? [] : must(await db.from("notifications").select("*").eq("is_read", false).is("emailed_at", null).eq("email_status", "")
+    .lt("created_at", cutoff).gt("created_at", since).order("created_at", { ascending: true }).limit(MAIL_BATCH * 3)) || [];
+  const ctx = list.length ? await mailPeople(list) : null;
+  const canReply = String(row.scopes || "").includes("gmail.readonly");
   for (const n of list) {
-    if (sent >= MAIL_BATCH || count >= MAIL_DAILY_CAP) break;
-    const p = people.get(n.user_id);
-    const skip = async (why: string) => { await db.from("notifications").update({ email_status: why }).eq("id", n.id); };
-    const portalClient = !!(p && p.client_id && p.portal_active);   // a client with portal access (2026-11bt)
-    const tester = !!(p && p.tester_for && p.tester_active);   // an outside tester (2026-11fh): same emails as a client
-    const portal = portalClient || tester;
-    if (!p || (!p.is_active && !portal)) { await skip("skipped: inactive"); continue; }
-    const pref = p.email_notifications || "all";
-    if (pref === "off") { await skip("skipped: off"); continue; }
-    if (pref === "direct" && !isDirect(n)) { await skip("skipped: not direct"); continue; }
-    if (n.tbl === "chat" && muted.has(n.user_id + "|" + n.entity_id) && !/mentioned you|tagged you/i.test(String(n.title || ""))) { await skip("skipped: muted"); continue; }
-    const last = seen.get(n.user_id);
-    // they're in the app: they'll see it there. (2026-11ec) "last seen" is saved on opening, leaving and every 5 minutes, so
-    // anything in the last 6 minutes means they're there (or only just left: the email follows on a later run if it's still unread)
-    if (last && last > new Date(now - 6 * 60000).toISOString()) continue;
-    const to = [...new Set([p.email, personal.get(n.user_id)].map((x) => String(x || "").trim().toLowerCase()).filter((x) => /^[^@\s<>"]+@[^@\s<>"]+\.[^@\s<>"]+$/.test(x)))];
-    if (!to.length) { await skip("skipped: no address"); continue; }
+    if (!ctx || sent >= MAIL_BATCH || count >= MAIL_DAILY_CAP) break;
+    const verdict = mailVerdict(n, ctx, now);
+    if (verdict === "wait") continue;
+    if (verdict) { await db.from("notifications").update({ email_status: verdict }).eq("id", n.id); continue; }
+    const p = ctx.people.get(n.user_id);
+    const { portal, tester } = portalOf(p);
+    const to = addressesOf(n.user_id, ctx);
     // still unread right now?
     const fresh = must(await db.from("notifications").select("is_read,emailed_at").eq("id", n.id).maybeSingle());
     if (!fresh || fresh.is_read || fresh.emailed_at) continue;
@@ -894,11 +927,10 @@ async function sendPendingEmails(row: Any, token: string) {
       const ins = await db.from("email_reply_tokens").insert(tokenRow);
       if (!ins.error) replyTo = replyAddress(row.google_email, tokenRow.token); else tokenRow = null;
     }
-    const link = APP_URL + (n.tbl && n.entity_id ? "#open/" + encodeURIComponent(n.tbl) + "/" + encodeURIComponent(n.entity_id) : "");
+    const link = openLink(n);
     const text = [String(n.title || "Notification"), n.body ? "\n" + String(n.body) : "", portal ? (n.tbl ? "\n\nOpen it in your " + (tester ? "tester" : "client") + " portal: " + link : "") : "\n\nOpen it in the workspace: " + link,
       replyTo ? "\n\nReply to this email to answer" + (n.tbl === "chat" ? " in the chat." : " with a comment.") : "",
-      portal ? "\n\n—\nYou get these emails from the Tcipher " + (tester ? "tester" : "client") + " portal. Change them in the portal under Profile › Email updates."
-        : "\n\n—\nYou get these emails because you weren’t in the workspace. Change what you get in My profile › Notification emails."].join("");
+      mailFooter(portal, tester)].join("");
     try {
       await g(token, GMAIL + "messages/send", { method: "POST", body: JSON.stringify({ raw: mimeText((portal ? "Tcipher" : "Tcipher Workspace") + " <" + row.google_email + ">", to, String(n.title || "New notification"), text, replyTo) }) });
       await db.from("notifications").update({ emailed_at: new Date().toISOString(), email_status: "sent" }).eq("id", n.id);
@@ -911,6 +943,61 @@ async function sendPendingEmails(row: Any, token: string) {
     }
   }
   if (sent) await db.from("mail_sender").update({ sent_day: day, sent_count: count, last_sent_at: new Date().toISOString(), last_error: "" }).eq("id", 1);
+  return sent;
+}
+/* (2026-11fl) one email per person with everything still unread from last night (9:50 pm to 10 am India time).
+   Sent from 10 am, once they aren't in the workspace; up to `room` emails per run. No reply-by-email (it covers many items). */
+const SUMMARY_SHOWN = 50;
+async function sendNightSummaries(row: Any, token: string, day: string, room: number) {
+  if (room <= 0) return 0;
+  const from = istAt(addDays(day, -1), QUIET_FROM, -NIGHT_LEAD_MIN), to = istAt(day, QUIET_TO);
+  const list = must(await db.from("notifications").select("*").eq("is_read", false).is("emailed_at", null).eq("email_status", "")
+    .gt("created_at", from).lt("created_at", to).order("created_at", { ascending: true }).limit(3000)) || [];
+  if (!list.length) return 0;
+  const now = Date.now(), ctx = await mailPeople(list);
+  const byUser = new Map<string, Any[]>();
+  for (const n of list) { if (!byUser.has(n.user_id)) byUser.set(n.user_id, []); byUser.get(n.user_id)!.push(n); }
+  const mark = async (ids: string[], patch: Any) => { for (let i = 0; i < ids.length; i += 200) must(await db.from("notifications").update(patch).in("id", ids.slice(i, i + 200))); };
+  let sent = 0;
+  for (const [uid, items] of byUser) {
+    if (sent >= room) break;
+    const keep: Any[] = [], never = new Map<string, string[]>();
+    let wait = false;
+    for (const n of items) {
+      const v = mailVerdict(n, ctx, now);
+      if (v === "wait") { wait = true; break; }
+      if (v) { if (!never.has(v)) never.set(v, []); never.get(v)!.push(n.id); } else keep.push(n);
+    }
+    if (wait) continue;   // in the workspace now: their summary goes once they've left, if anything is still unread
+    for (const [why, ids] of never) await mark(ids, { email_status: why });
+    if (!keep.length) continue;
+    // still unread right now?
+    const fresh = must(await db.from("notifications").select("id,is_read,emailed_at").in("id", keep.map((n) => n.id))) || [];
+    const open = new Set(fresh.filter((f: Any) => !f.is_read && !f.emailed_at).map((f: Any) => f.id));
+    const items2 = keep.filter((n) => open.has(n.id));
+    if (!items2.length) continue;
+    const { portal, tester } = portalOf(ctx.people.get(uid));
+    const N = items2.length, hm = (iso: string) => new Intl.DateTimeFormat("en-IN", { timeZone: TZ, hour: "numeric", minute: "2-digit" }).format(new Date(iso));
+    const where = portal ? "your " + (tester ? "tester" : "client") + " portal" : "the workspace";
+    const lines = items2.slice(0, SUMMARY_SHOWN).map((n, i) => "\n\n" + (i + 1) + ". " + String(n.title || "Notification") + "  (" + hm(n.created_at) + ")" +
+      (n.body ? "\n" + String(n.body).replace(/\s+/g, " ").slice(0, 300) : "") + (n.tbl && n.entity_id ? "\nOpen: " + openLink(n) : ""));
+    const text = ["While notification emails were paused overnight (10 pm to 10 am), you got " + (N === 1 ? "1 notification" : N + " notifications") + " you haven’t read yet:",
+      ...lines, N > SUMMARY_SHOWN ? "\n\n…and " + (N - SUMMARY_SHOWN) + " more in " + where + "." : "",
+      "\n\nOpen " + where + ": " + APP_URL,
+      "\n\nNotification emails pause from 10 pm to 10 am India time. What arrives then comes together in one summary at 10 am.",
+      mailFooter(portal, tester)].join("");
+    const subject = "Overnight summary: " + (N === 1 ? "1 notification" : N + " notifications");
+    try {
+      await g(token, GMAIL + "messages/send", { method: "POST", body: JSON.stringify({ raw: mimeText((portal ? "Tcipher" : "Tcipher Workspace") + " <" + row.google_email + ">", addressesOf(uid, ctx), subject, text) }) });
+      await mark(items2.map((n) => n.id), { emailed_at: new Date().toISOString(), email_status: "sent: summary" });
+      const chats = [...new Set(items2.filter((n) => n.tbl === "chat" && n.entity_id).map((n) => n.entity_id))];
+      if (chats.length) await db.from("chat_email_log").upsert(chats.map((c) => ({ user_id: uid, channel_id: c, last_emailed_at: new Date().toISOString() })), { onConflict: "user_id,channel_id" });
+      sent++;
+    } catch (e) {
+      await mark(items2.map((n) => n.id), { email_status: "failed: summary: " + String((e as Error)?.message || e).slice(0, 110) });
+      await db.from("mail_sender").update({ last_error: "Sending failed: " + String((e as Error)?.message || e).slice(0, 200) }).eq("id", 1);
+    }
+  }
   return sent;
 }
 // the reply itself, without the quoted email below it
